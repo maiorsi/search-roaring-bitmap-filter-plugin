@@ -85,5 +85,32 @@ Content-Type: application/json
   }
 }
 
+### Search using the compound empty-or-overlap operation with the standard binary layout
+# `layout: "binary"` reads the standard [VInt count][VInt length][bitmap] doc-value envelope
+# and `=?&&` folds "empty OR overlap" into one invocation.
+POST {{scheme}}://{{host}}:{{port}}/my-index/_search
+Content-Type: application/json
+
+{
+  "query": {
+    "bool": {
+      "filter": {
+        "script": {
+          "script": {
+            "source": "roaring_bitmap_filter",
+            "lang": "roaring_bitmap",
+            "params": {
+              "field": "rb",
+              "operation": "=?&&",
+              "layout": "binary",
+              "terms": "OjAAAAEAAAAAAAIAEAAAAAMABQAIAA=="
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 ### Delete the index
 DELETE {{scheme}}://{{host}}:{{port}}/my-index

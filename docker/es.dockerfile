@@ -1,4 +1,4 @@
-FROM docker.elastic.co/elasticsearch/elasticsearch:9.2.0
+FROM docker.elastic.co/elasticsearch/elasticsearch:9.5.7
 
 # Copy plugin distribution into the image and install it.
 # Expects that `./gradlew :es:distZip` has produced

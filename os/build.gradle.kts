@@ -16,9 +16,9 @@ repositories {
 }
 
 dependencies {
-    api("org.roaringbitmap:RoaringBitmap:1.3.0")
-    compileOnly("org.opensearch:opensearch:3.3.2")
-    testImplementation("org.opensearch:opensearch:3.3.2")
+    api("org.roaringbitmap:RoaringBitmap:1.6.31")
+    compileOnly("org.opensearch:opensearch:3.10.1")
+    testImplementation("org.opensearch:opensearch:3.10.1")
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
@@ -31,6 +31,14 @@ java {
 
 tasks.named<Test>("test") {
     useJUnitPlatform()
+}
+
+tasks.register<JavaExec>("benchmark") {
+    group = "verification"
+    description = "Runs the dependency-free RoaringBitmap decode/filter benchmark"
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("io.github.maiorsi.opensearch.RoaringBitmapBenchmark")
+    jvmArgs("-Xmx2g")
 }
 
 tasks.register(name = "distZip", type = Zip::class) {

@@ -1,10 +1,7 @@
 package io.github.maiorsi.opensearch;
 
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.util.BytesRef;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.plugins.Plugin;
@@ -21,54 +18,10 @@ import java.util.*;
  * OpenSearch variant of the Roaring Bitmap filter plugin.
  */
 public class RoaringBitmapFilterPlugin extends Plugin implements ScriptPlugin {
-    private static final short SERIAL_COOKIE_NO_RUNCONTAINER = 12346;
-    private static final short SERIAL_COOKIE = 12347;
-    private static final byte[] EMPTY_BYTE_ARRAY = new byte[0];
-    private static final Logger logger = LogManager.getLogger(RoaringBitmapFilterPlugin.class);
-
-    private enum Operation {
-        CONTAINS("@>", "contains"),
-        IS_CONTAINED_BY("<@", "is_contained_by"),
-        OVERLAP("&&", "overlap"),
-        EQUAL("=", "equal"),
-        NOT_EQUAL("<>", "not_equal");
-
-        private final String[] aliases;
-
-        Operation(String... aliases) {
-            this.aliases = aliases;
-        }
-
-        public static Operation fromString(String op) {
-            return Arrays.stream(values())
-                .filter(v -> Arrays.stream(v.aliases).anyMatch(alias -> alias.equals(op)))
-                .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("Invalid operation: " + op));
-        }
-    }
 
     @Override
     public ScriptEngine getScriptEngine(Settings settings, Collection<ScriptContext<?>> contexts) {
         return new RoaringBitmapFilterScriptEngine();
-    }
-
-    public static byte[] findDataWithMagicBytes(byte[] sourceArray) {
-        if (sourceArray == null || sourceArray.length < 2) {
-            return EMPTY_BYTE_ARRAY;
-        }
-
-        for (int i = 0; i < sourceArray.length - 1; i++) {
-            short current = (short) ((sourceArray[i] & 0xFF) | (sourceArray[i + 1] << 8));
-
-            if (current == SERIAL_COOKIE_NO_RUNCONTAINER || current == SERIAL_COOKIE) {
-                int resultLength = sourceArray.length - i;
-                byte[] result = new byte[resultLength];
-                System.arraycopy(sourceArray, i, result, 0, resultLength);
-                return result;
-            }
-        }
-
-        return EMPTY_BYTE_ARRAY;
     }
 
     private static class RoaringBitmapFilterScriptEngine implements ScriptEngine {
@@ -110,16 +63,33 @@ public class RoaringBitmapFilterPlugin extends Plugin implements ScriptPlugin {
         private static final String FIELD_PARAM = "field";
         private static final String TERMS_PARAM = "terms";
         private static final String OPERATION_PARAM = "operation";
+        private static final String HEADER_BYTES_PARAM = "header_bytes";
+        private static final String LAYOUT_PARAM = "layout";
+        private static final String STRICT_PARAM = "strict";
 
         @Override
         public FilterScript.LeafFactory newFactory(Map<String, Object> params, SearchLookup lookup) {
             validateParameters(params);
 
+            String field = params.get(FIELD_PARAM).toString();
             String terms = params.get(TERMS_PARAM).toString();
             Operation operation = Operation.fromString(params.get(OPERATION_PARAM).toString());
+            int headerBytes = intParameter(params, HEADER_BYTES_PARAM,
+                    RoaringBitmapCodec.AUTO_DETECT_HEADER);
+            if (params.get(LAYOUT_PARAM) != null) {
+                headerBytes = layoutHeaderBytes(params, headerBytes);
+            }
+            if (headerBytes < RoaringBitmapCodec.BINARY_DOC_VALUE_HEADER) {
+                throw new IllegalArgumentException(
+                        "Parameter [" + HEADER_BYTES_PARAM + "] must be >= "
+                                + RoaringBitmapCodec.BINARY_DOC_VALUE_HEADER
+                                + " (or use [" + LAYOUT_PARAM + "])");
+            }
+            boolean strict = booleanParameter(params, STRICT_PARAM, false);
 
             RoaringBitmap rBitmap = deserializeBitmap(terms);
-            return new RoaringBitmapFilterLeafFactory(params, lookup, rBitmap, operation);
+            return new RoaringBitmapFilterLeafFactory(
+                    params, lookup, field, rBitmap, operation, headerBytes, strict);
         }
 
         private void validateParameters(Map<String, Object> params) {
@@ -127,19 +97,82 @@ public class RoaringBitmapFilterPlugin extends Plugin implements ScriptPlugin {
                 FIELD_PARAM, "Missing parameter [field]",
                 TERMS_PARAM, "Missing parameter [terms]",
                 OPERATION_PARAM, "Missing parameter [operation]").forEach((key, message) -> {
-                    if (!params.containsKey(key)) {
+                    if (params.get(key) == null) {
                         throw new IllegalArgumentException(message);
                     }
                 });
         }
 
+        private int intParameter(Map<String, Object> params, String key, int defaultValue) {
+            Object value = params.get(key);
+            if (value == null) {
+                return defaultValue;
+            }
+            try {
+                return Integer.parseInt(value.toString());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException(
+                        "Parameter [" + key + "] must be an integer", e);
+            }
+        }
+
+        private int layoutHeaderBytes(Map<String, Object> params, int headerBytes) {
+            String layout = params.get(LAYOUT_PARAM).toString();
+            return switch (layout) {
+                case "auto" -> RoaringBitmapCodec.AUTO_DETECT_HEADER;
+                case "binary", "binary_doc_value" ->
+                        RoaringBitmapCodec.BINARY_DOC_VALUE_HEADER;
+                case "raw" -> 0;
+                case "fixed" -> {
+                    if (params.get(HEADER_BYTES_PARAM) == null) {
+                        throw new IllegalArgumentException(
+                                "Parameter [layout=fixed] requires [header_bytes]");
+                    }
+                    if (headerBytes < 0) {
+                        throw new IllegalArgumentException(
+                                "Parameter [header_bytes] must be >= 0 when [layout=fixed]");
+                    }
+                    yield headerBytes;
+                }
+                default -> throw new IllegalArgumentException(
+                        "Unknown layout [" + layout + "]; expected auto, binary, raw or fixed");
+            };
+        }
+
+        private boolean booleanParameter(Map<String, Object> params, String key, boolean defaultValue) {
+            Object value = params.get(key);
+            if (value == null) {
+                return defaultValue;
+            }
+            String text = value.toString();
+            if ("true".equalsIgnoreCase(text)) {
+                return true;
+            }
+            if ("false".equalsIgnoreCase(text)) {
+                return false;
+            }
+            throw new IllegalArgumentException(
+                    "Parameter [" + key + "] must be true or false");
+        }
+
         private RoaringBitmap deserializeBitmap(String terms) {
+            final byte[] bytes;
+            try {
+                bytes = Base64.getDecoder().decode(terms);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(
+                        "Parameter [terms] is not valid Base64-encoded bitmap data", e);
+            }
+
             try {
                 RoaringBitmap rBitmap = new RoaringBitmap();
-                rBitmap.deserialize(ByteBuffer.wrap(Base64.getDecoder().decode(terms)));
+                rBitmap.deserialize(ByteBuffer.wrap(bytes));
                 return rBitmap;
             } catch (IOException e) {
                 throw ExceptionsHelper.convertToOpenSearchException(e);
+            } catch (RuntimeException e) {
+                throw new IllegalArgumentException(
+                        "Parameter [terms] is not a valid serialized roaring bitmap", e);
             }
         }
 
@@ -155,20 +188,25 @@ public class RoaringBitmapFilterPlugin extends Plugin implements ScriptPlugin {
         private final String field;
         private final RoaringBitmap rBitmap;
         private final Operation operation;
+        private final int headerBytes;
+        private final boolean strict;
 
         RoaringBitmapFilterLeafFactory(Map<String, Object> params, SearchLookup lookup,
-                RoaringBitmap rBitmap, Operation operation) {
+                String field, RoaringBitmap rBitmap, Operation operation,
+                int headerBytes, boolean strict) {
             this.params = params;
             this.lookup = lookup;
+            this.field = field;
             this.rBitmap = rBitmap;
-            this.field = params.get("field").toString();
             this.operation = operation;
+            this.headerBytes = headerBytes;
+            this.strict = strict;
         }
 
         @Override
         public FilterScript newInstance(LeafReaderContext ctx) throws IOException {
-            final BinaryDocValues leafDocValues = ctx.reader().getBinaryDocValues(field);
-            if (leafDocValues == null) {
+            final BinaryDocValues docValues = ctx.reader().getBinaryDocValues(field);
+            if (docValues == null) {
                 return new FilterScript(params, lookup, ctx) {
                     @Override
                     public boolean execute() {
@@ -177,44 +215,40 @@ public class RoaringBitmapFilterPlugin extends Plugin implements ScriptPlugin {
                 };
             }
 
-            return new FilterScript(params, lookup, ctx) {
-                // per-leaf doc values reference
-                private final BinaryDocValues docValues = leafDocValues;
-                private boolean missing = false;
+            return new RoaringBitmapFilterScript(
+                    params, lookup, ctx, docValues, rBitmap, operation,
+                    headerBytes, strict, field);
+        }
+    }
 
-                @Override
-                public void setDocument(int docid) {
-                    try {
-                        // advanceExact positions to the requested doc and returns whether a value exists
-                        this.missing = !docValues.advanceExact(docid);
-                    } catch (IOException e) {
-                        throw ExceptionsHelper.convertToOpenSearchException(e);
-                    }
-                    super.setDocument(docid);
-                }
+    static final class RoaringBitmapFilterScript extends FilterScript {
+        private final RoaringBitmapMatcher matcher;
 
-                @Override
-                public boolean execute() {
-                    if (missing) {
-                        return false;
-                    }
-                    try {
-                        BytesRef docVal = docValues.binaryValue();
-                        RoaringBitmap docBitmap = new RoaringBitmap();
-                        docBitmap.deserialize(ByteBuffer.wrap(findDataWithMagicBytes(docVal.bytes)));
+        RoaringBitmapFilterScript(Map<String, Object> params, SearchLookup lookup,
+                LeafReaderContext ctx, BinaryDocValues docValues, RoaringBitmap rBitmap,
+                Operation operation, int headerBytes, boolean strict, String field) {
+            super(params, lookup, ctx);
+            this.matcher = new RoaringBitmapMatcher(
+                    docValues, rBitmap, operation, headerBytes, strict, field);
+        }
 
-                        return switch (operation) {
-                            case CONTAINS -> docBitmap.contains(rBitmap);
-                            case IS_CONTAINED_BY -> rBitmap.contains(docBitmap);
-                            case OVERLAP -> RoaringBitmap.intersects(docBitmap, rBitmap);
-                            case EQUAL -> docBitmap.equals(rBitmap);
-                            case NOT_EQUAL -> !docBitmap.equals(rBitmap);
-                        };
-                    } catch (IOException e) {
-                        throw ExceptionsHelper.convertToOpenSearchException(e);
-                    }
-                }
-            };
+        @Override
+        public void setDocument(int docid) {
+            super.setDocument(docid);
+            try {
+                matcher.setDocument(docid);
+            } catch (IOException e) {
+                throw ExceptionsHelper.convertToOpenSearchException(e);
+            }
+        }
+
+        @Override
+        public boolean execute() {
+            try {
+                return matcher.matches();
+            } catch (IOException e) {
+                throw ExceptionsHelper.convertToOpenSearchException(e);
+            }
         }
     }
 }

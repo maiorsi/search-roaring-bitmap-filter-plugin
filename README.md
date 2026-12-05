@@ -10,19 +10,27 @@ document's bitmap and a reference bitmap supplied at query time.
 Goals
  - Fast membership and set operations using RoaringBitmap binary representations
  - Low-overhead script integration with search-time filtering
- - Simple packaging so the plugin can be installed into an ES 9.2.0 node or OS 2.4.0 node
+ - Simple packaging so the plugin can be installed into an ES 9.5.7 node or OS 3.10.1 node
 
 Key files and layout
  - `es/src/main/java/io/github/maiorsi/elasticsearch/RoaringBitmapFilterPlugin.java`
  	 — Elasticsearch plugin implementation and script engine.
+ - `es/src/main/java/io/github/maiorsi/elasticsearch/RoaringBitmapCodec.java`
+ 	 — no-copy doc-value decoding, including the standard ES/OS `binary`
+ 	 envelope and raw/fixed layouts.
+ - `es/src/main/java/io/github/maiorsi/elasticsearch/Operation.java` — set
+ 	 operations, including the compound "empty or ..." variants.
+ - `es/src/main/java/io/github/maiorsi/elasticsearch/RoaringBitmapMatcher.java`
+ 	 — platform-independent per-document matching used by the script.
  - `es/src/assembly/plugin-descriptor.properties` — ES plugin descriptor (classname,
  	 ES/java version, name, version) included in the distribution zip.
  - `es/build.gradle.kts` — ES module build config (produces `es/build/distributions/es-rb-plugin.zip` via `:es:distZip`).
  - `os/src/main/java/io/github/maiorsi/opensearch/RoaringBitmapFilterPlugin.java` — OpenSearch variant of the same plugin.
  - `os/src/assembly/plugin-descriptor.properties` — OS plugin descriptor (opensearch/java version, name, version).
  - `os/build.gradle.kts` — OS module build config (produces `os/build/distributions/os-rb-plugin.zip` via `:os:distZip`).
- - `docker/Dockerfile` and `docker-compose.yml` — sample Docker setup to run
-	 Elasticsearch 9.2.0 with the built plugin installed.
+ - `docker/es.dockerfile`, `docker/os.dockerfile` and `docker-compose.yml` — sample
+	 Docker setup to run Elasticsearch 9.5.7 / OpenSearch 3.10.1 with the built
+	 plugins installed.
  - `build.gradle.kts` (root) — convenience Gradle task `dockerComposeUp` which
  	depends on `:es:distZip`.
 
@@ -33,6 +41,16 @@ Features / supported operations
  - OVERLAP (aliases: `&&`, `overlap`) — bitmaps intersect
  - EQUAL (aliases: `=`, `equal`) — bitmaps are equal
  - NOT_EQUAL (aliases: `<>`, `not_equal`) — bitmaps differ
+ - Compound "empty or ..." operations, which fold the common
+	 `should: [ equals-empty, operation ]` pair into one script invocation:
+	 `EMPTY_OR_CONTAINS` (`=?@>`, `empty_or_contains`),
+	 `EMPTY_OR_IS_CONTAINED_BY` (`=?<@`, `empty_or_is_contained_by`),
+	 `EMPTY_OR_OVERLAP` (`=?&&`, `empty_or_overlap`) and
+	 `EMPTY_OR_EQUAL` (`=?=`, `empty_or_equal`).
+
+Documents that do not have a value in the configured field are denied. A
+document value that cannot be decoded is denied and logged (rate limited);
+pass `strict: true` to fail the search instead.
 
 How the script is called
  - Script engine type: `roaring_bitmap`
@@ -71,6 +89,57 @@ Parameters
 	 reference bitmap for the operation.
  - `operation` (string) — one of the supported operators/symbols or textual
 	 aliases (see supported operations above).
+ - `layout` (string, optional, default `auto`) — how the serialized bitmap is
+	 wrapped inside the doc value:
+	 - `auto` — first try the standard Elasticsearch/OpenSearch `binary` field
+		 envelope in O(1), then fall back to scanning for the RoaringBitmap
+		 cookie. This keeps existing custom layouts working.
+	 - `binary` — require the standard `binary` field envelope
+		 (`[VInt valueCount][VInt length][bitmap]`). Use this for normal
+		 `"type": "binary"` mappings.
+	 - `raw` — the doc value is the naked serialized bitmap (offset 0).
+	 - `fixed` — use `header_bytes` as a constant prefix length.
+ - `header_bytes` (integer, optional) — a fixed prefix length. Only meaningful
+	 with `layout: "fixed"`; `-1` is auto and `-2` requires the binary
+	 envelope. Do **not** use `header_bytes: 0` for a standard `binary` field:
+	 its header is variable-length.
+ - `strict` (boolean, optional, default `false`) — when `true`, a malformed
+	 doc value fails the search; otherwise the document is denied and a
+	 rate-limited warning is logged.
+
+Confirming the doc-value layout
+ - A standard Elasticsearch/OpenSearch `"type": "binary"` field stores doc
+	 values as `[VInt valueCount][VInt length][serialized bitmap]` (see
+	 `BinaryFieldMapper.CustomBinaryDocValuesField`). For one bitmap this looks
+	 like `01 26 3a30...` for a 38-byte bitmap — a 2–6 byte header whose size
+	 depends on the bitmap length. A fixed offset is therefore wrong for this
+	 mapping.
+ - `layout: "binary"` (or the default `auto`) reads this envelope without a
+	 byte-by-byte scan. `layout: "raw"` is for writers that store the bare
+	 serialized bitmap.
+ - To confirm against a running index without changing data, run a small
+	 query twice with `strict: true`: once with `layout: "binary"` and once
+	 with `layout: "raw"`. The correct layout returns hits; the wrong one fails
+	 with a malformed-doc-value error. `auto` is a safe fallback that accepts
+	 either.
+
+Performance notes
+ - Put the script inside `bool.filter` (or `constant_score`) rather than a
+	 scoring `bool.should`, so the result can be cached and does not contribute
+	 to scores.
+ - Pass `layout: "binary"` (or leave the default `auto`) for a standard
+	 `binary` field; it avoids the cookie scan. Use `layout: "raw"` only when
+	 the doc value is the bare serialized bitmap.
+ - Use the compound `EMPTY_OR_*` operation instead of two `should` clauses to
+	 halve script invocations and bitmap deserialisations.
+ - Serialise the reference bitmap the same way every time (for example always
+	 call `runOptimize()` or never call it). Equal bitmaps with different
+	 container encodings produce different cache keys.
+ - The included benchmark measures both decode strategies and a mutable vs
+	 `ImmutableRoaringBitmap` comparison. The zero-copy immutable view removes
+	 per-document allocation but is not enabled by default: its operation cost
+	 depends on bitmap size and the mix of match/no-match, so validate it
+	 against real data before switching.
 
 How to build (local)
 
@@ -96,9 +165,22 @@ unzip -d /tmp/es-rb-plugin es/build/distributions/es-rb-plugin.zip
 find /tmp/es-rb-plugin -type f -name "*.jar" -exec jar tf {} \; | grep RoaringBitmapFilterPlugin.class
 ```
 
+Performance / benchmarking
+ - Each module has a dependency-free benchmark that indexes a synthetic corpus
+	 and reports per-document latency/allocation for the supported operations,
+	 plus a decode-strategy micro-benchmark:
+
+```fish
+./gradlew :es:benchmark
+./gradlew :os:benchmark
+```
+
+ - It uses only the existing Lucene/RoaringBitmap test dependencies — no JMH or
+	 additional libraries. Compare runs on the same JVM and machine.
+
 Run with Docker Compose
  - The repository includes a `docker/es.dockerfile` for Elasticsearch and a `docker/os.dockerfile` for Opensearch and a `docker-compose.yml`.
- 	The Dockerfile installs the generated plugin zips into an Elasticsearch 9.2.0 image and Opensearch 2.4.0 image respectively.
+ 	The Dockerfile installs the generated plugin zips into an Elasticsearch 9.5.7 image and Opensearch 3.10.1 image respectively.
 
 Simplest (rebuild and run):
 

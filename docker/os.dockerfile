@@ -1,4 +1,4 @@
-FROM opensearchproject/opensearch:3.3.2
+FROM opensearchproject/opensearch:3.10.1
 
 # Copy plugin distribution into the image and install it.
 # Expects that `./gradlew :os:distZip` has produced
