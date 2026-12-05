@@ -31,6 +31,11 @@ enum Operation {
             .orElseThrow(() -> new IllegalArgumentException("Invalid operation: " + op));
     }
 
+    /** Canonical form used when the query is serialised back to XContent. */
+    String symbol() {
+        return aliases[0];
+    }
+
     boolean matches(RoaringBitmap doc, RoaringBitmap ref) {
         return switch (this) {
             case CONTAINS -> doc.contains(ref);

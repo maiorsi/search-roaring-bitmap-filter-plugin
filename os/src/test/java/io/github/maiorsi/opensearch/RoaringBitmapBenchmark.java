@@ -7,6 +7,11 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.LRUQueryCache;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryCachingPolicy;
+import org.apache.lucene.search.TotalHitCountCollector;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
@@ -17,6 +22,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Optional;
 import java.util.Random;
 
@@ -36,6 +42,16 @@ public final class RoaringBitmapBenchmark {
     private static final int MEASURED_RUNS = 7;
     private static final int UNIVERSAL_SET_SIZE = 1_000_000;
     private static final int MISSING_EVERY = 17;
+    private static final QueryCachingPolicy ALWAYS_CACHE = new QueryCachingPolicy() {
+        @Override
+        public void onUse(Query query) {
+        }
+
+        @Override
+        public boolean shouldCache(Query query) {
+            return true;
+        }
+    };
 
     private RoaringBitmapBenchmark() {
     }
@@ -77,6 +93,7 @@ public final class RoaringBitmapBenchmark {
         }
 
         decodeMicroBenchmark();
+        queryBenchmark();
         immutableComparison();
     }
 
@@ -121,6 +138,51 @@ public final class RoaringBitmapBenchmark {
             }
         }
         return matched;
+    }
+
+    private static void queryBenchmark() throws IOException {
+        System.out.println("== native query (4,096 docs, 1,024 values per bitmap) ==");
+        try (DirectoryReader reader = index(1_024)) {
+            RoaringBitmap reference = randomBitmap(new Random(7), 1_024);
+            String terms = Base64.getEncoder().encodeToString(serialize(reference));
+
+            IndexSearcher uncached = new IndexSearcher(reader);
+            runSearchBenchmark("query (no cache)", uncached,
+                    new RoaringBitmapQuery("rb", terms, reference, Operation.OVERLAP,
+                            RoaringBitmapCodec.BINARY_DOC_VALUE_HEADER, false));
+
+            IndexSearcher cached = new IndexSearcher(reader);
+            cached.setQueryCache(new LRUQueryCache(1024, 64L << 20, ctx -> true, 1f));
+            cached.setQueryCachingPolicy(ALWAYS_CACHE);
+            runSearchBenchmark("query (cache warm)", cached,
+                    new RoaringBitmapQuery("rb", terms, reference, Operation.OVERLAP,
+                            RoaringBitmapCodec.BINARY_DOC_VALUE_HEADER, false));
+        }
+        System.out.println();
+    }
+
+    private static void runSearchBenchmark(String label, IndexSearcher searcher, Query query)
+            throws IOException {
+        for (int i = 0; i < WARMUP_RUNS; i++) {
+            count(searcher, query);
+        }
+
+        long bestNanos = Long.MAX_VALUE;
+        int hits = 0;
+        for (int i = 0; i < MEASURED_RUNS; i++) {
+            long started = System.nanoTime();
+            hits = count(searcher, query);
+            bestNanos = Math.min(bestNanos, System.nanoTime() - started);
+        }
+
+        System.out.printf("%-28s %12.0f ns/search %10d hits%n",
+                label, bestNanos / (double) MEASURED_RUNS, hits);
+    }
+
+    private static int count(IndexSearcher searcher, Query query) throws IOException {
+        TotalHitCountCollector collector = new TotalHitCountCollector();
+        searcher.search(query, collector);
+        return collector.getTotalHits();
     }
 
     private static void decodeMicroBenchmark() throws IOException {

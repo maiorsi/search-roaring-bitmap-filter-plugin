@@ -5,6 +5,7 @@ import org.roaringbitmap.RoaringBitmap;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Base64;
 
 /**
  * Decodes RoaringBitmap values from binary doc-values without copying the
@@ -40,6 +41,72 @@ final class RoaringBitmapCodec {
         RoaringBitmap bitmap = new RoaringBitmap();
         bitmap.deserialize(slice(value, headerBytes));
         return bitmap;
+    }
+
+    /**
+     * Decodes the Base64 {@code terms} query parameter into a bitmap.
+     *
+     * <p>This is shared by the script and the query so both reject malformed
+     * input with the same message and at the same point in execution.
+     */
+    static RoaringBitmap decodeBase64(String terms) {
+        final byte[] bytes;
+        try {
+            bytes = Base64.getDecoder().decode(terms);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(
+                    "Parameter [terms] is not valid Base64-encoded bitmap data", e);
+        }
+        return decode(bytes);
+    }
+
+    static RoaringBitmap decode(byte[] bytes) {
+        try {
+            RoaringBitmap bitmap = new RoaringBitmap();
+            bitmap.deserialize(ByteBuffer.wrap(bytes));
+            return bitmap;
+        } catch (IOException | RuntimeException e) {
+            throw new IllegalArgumentException(
+                    "Parameter [terms] is not a valid serialized roaring bitmap", e);
+        }
+    }
+
+    /**
+     * Resolves the {@code layout} / {@code header_bytes} query parameters into
+     * the single integer understood by {@link #slice(BytesRef, int)}.
+     */
+    static int resolveHeaderBytes(Integer headerBytes, Object layout) {
+        if (layout == null) {
+            return headerBytes == null ? AUTO_DETECT_HEADER : headerBytes;
+        }
+        String value = layout.toString();
+        return switch (value) {
+            case "auto" -> AUTO_DETECT_HEADER;
+            case "binary", "binary_doc_value" -> BINARY_DOC_VALUE_HEADER;
+            case "raw" -> 0;
+            case "fixed" -> {
+                if (headerBytes == null) {
+                    throw new IllegalArgumentException(
+                            "Parameter [layout=fixed] requires [header_bytes]");
+                }
+                if (headerBytes < 0) {
+                    throw new IllegalArgumentException(
+                            "Parameter [header_bytes] must be >= 0 when [layout=fixed]");
+                }
+                yield headerBytes;
+            }
+            default -> throw new IllegalArgumentException(
+                    "Unknown layout [" + value + "]; expected auto, binary, raw or fixed");
+        };
+    }
+
+    static int validateHeaderBytes(int headerBytes) {
+        if (headerBytes < BINARY_DOC_VALUE_HEADER) {
+            throw new IllegalArgumentException(
+                    "Parameter [header_bytes] must be >= " + BINARY_DOC_VALUE_HEADER
+                            + " (or use [layout])");
+        }
+        return headerBytes;
     }
 
     /**

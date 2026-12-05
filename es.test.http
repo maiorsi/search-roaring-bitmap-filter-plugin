@@ -112,5 +112,26 @@ Content-Type: application/json
   }
 }
 
+### Native roaring_bitmap query (cacheable) — same semantics as the script
+# Opt-in alternative to the script. Use it inside bool.filter so Lucene can
+# cache the per-segment doc-id set when the same terms are reused.
+POST {{scheme}}://{{host}}:{{port}}/my-index/_search
+Content-Type: application/json
+
+{
+  "query": {
+    "bool": {
+      "filter": {
+        "roaring_bitmap": {
+          "field": "rb",
+          "operation": "@>",
+          "layout": "binary",
+          "terms": "OjAAAAEAAAAAAAIAEAAAAAMABQAIAA=="
+        }
+      }
+    }
+  }
+}
+
 ### Delete the index
 DELETE {{scheme}}://{{host}}:{{port}}/my-index

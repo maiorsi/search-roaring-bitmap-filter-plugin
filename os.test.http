@@ -89,6 +89,27 @@ Content-Type: application/json
   }
 }
 
+### Native roaring_bitmap query (cacheable) — same semantics as the script
+# Opt-in alternative to the script. Use it inside bool.filter so Lucene can
+# cache the per-segment doc-id set when the same terms are reused.
+POST {{os_scheme}}://{{os_host}}:{{os_port}}/my-index/_search
+Content-Type: application/json
+
+{
+  "query": {
+    "bool": {
+      "filter": {
+        "roaring_bitmap": {
+          "field": "rb",
+          "operation": "@>",
+          "layout": "binary",
+          "terms": "OjAAAAEAAAAAAAIAEAAAAAMABQAIAA=="
+        }
+      }
+    }
+  }
+}
+
 ### Search OpenSearch (dev) with roaring bitmap filter: find documents where rb contains all of [1, 2, 3, 4, 5, 8]
 # Should NOT return any documents
 POST {{os_scheme}}://{{os_host}}:{{os_port}}/my-index/_search

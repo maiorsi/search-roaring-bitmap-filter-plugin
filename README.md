@@ -5,7 +5,8 @@ filtering operations over document attributes (for example: security attributes,
 access-control sets, feature flags, or any other set-like metadata stored per
 document). The plugin exposes a small script engine that performs set
 operations (contains, contained-by, overlap, equality) between an indexed
-document's bitmap and a reference bitmap supplied at query time.
+document's bitmap and a reference bitmap supplied at query time, plus an
+opt-in native `roaring_bitmap` query that can use Lucene's query cache.
 
 Goals
  - Fast membership and set operations using RoaringBitmap binary representations
@@ -14,16 +15,20 @@ Goals
 
 Key files and layout
  - `es/src/main/java/io/github/maiorsi/elasticsearch/RoaringBitmapFilterPlugin.java`
- 	 — Elasticsearch plugin implementation and script engine.
+	 — Elasticsearch plugin implementation and script engine.
  - `es/src/main/java/io/github/maiorsi/elasticsearch/RoaringBitmapCodec.java`
- 	 — no-copy doc-value decoding, including the standard ES/OS `binary`
- 	 envelope and raw/fixed layouts.
+	 — no-copy doc-value decoding, including the standard ES/OS `binary`
+	 envelope and raw/fixed layouts.
  - `es/src/main/java/io/github/maiorsi/elasticsearch/Operation.java` — set
- 	 operations, including the compound "empty or ..." variants.
+	 operations, including the compound "empty or ..." variants.
  - `es/src/main/java/io/github/maiorsi/elasticsearch/RoaringBitmapMatcher.java`
- 	 — platform-independent per-document matching used by the script.
+	 — platform-independent per-document matching used by the script.
+ - `es/src/main/java/io/github/maiorsi/elasticsearch/RoaringBitmapQueryBuilder.java`
+	 — opt-in native `roaring_bitmap` query builder and XContent parser.
+ - `es/src/main/java/io/github/maiorsi/elasticsearch/RoaringBitmapQuery.java`
+	 — cacheable Lucene query backing the native query DSL.
  - `es/src/assembly/plugin-descriptor.properties` — ES plugin descriptor (classname,
- 	 ES/java version, name, version) included in the distribution zip.
+	 ES/java version, name, version) included in the distribution zip.
  - `es/build.gradle.kts` — ES module build config (produces `es/build/distributions/es-rb-plugin.zip` via `:es:distZip`).
  - `os/src/main/java/io/github/maiorsi/opensearch/RoaringBitmapFilterPlugin.java` — OpenSearch variant of the same plugin.
  - `os/src/assembly/plugin-descriptor.properties` — OS plugin descriptor (opensearch/java version, name, version).
@@ -32,7 +37,7 @@ Key files and layout
 	 Docker setup to run Elasticsearch 9.5.7 / OpenSearch 3.10.1 with the built
 	 plugins installed.
  - `build.gradle.kts` (root) — convenience Gradle task `dockerComposeUp` which
- 	depends on `:es:distZip`.
+	depends on `:es:distZip`.
 
 Features / supported operations
  - CONTAINS (aliases: `@>`, `contains`) — document bitmap contains reference
@@ -107,6 +112,45 @@ Parameters
 	 doc value fails the search; otherwise the document is denied and a
 	 rate-limited warning is logged.
 
+Native `roaring_bitmap` query (opt-in)
+ - The same filtering is also exposed as a first-class query. It is additive:
+	 the existing `roaring_bitmap_filter` script keeps working unchanged.
+ - Unlike the script, the native query is a `ConstantScoreWeight` marked
+	 cacheable, so a reference bitmap reused across searches can be served from
+	 Lucene's query cache. Put it inside `bool.filter` (or `constant_score`).
+
+```json
+{
+	"query": {
+		"bool": {
+			"filter": [
+				{
+					"roaring_bitmap": {
+						"field": "security_attrs",
+						"terms": "<BASE64_ROARING_BITMAP>",
+						"operation": "@>",
+						"layout": "binary"
+					}
+				}
+			]
+		}
+	}
+}
+```
+
+ - It accepts the same `field`, `terms`, `operation`, `layout`,
+	 `header_bytes` and `strict` parameters as the script, plus the standard
+	 `boost` and `_name`.
+ - The query is registered by the plugin via `SearchPlugin.getQueries()`; it
+	 requires no mapping change and no reindex. Migrate per request (or behind
+	 an application-level rollout flag) by replacing the `script` clause with a
+	 `roaring_bitmap` clause.
+ - Because the cache key includes the raw `terms` string, `operation`,
+	 `header_bytes` and `strict`, serialise the reference bitmap identically on
+	 every request (e.g. always call `runOptimize()` or never call it) to get
+	 cache hits. The cache is per segment and is invalidated by refresh or
+	 merge.
+
 Confirming the doc-value layout
  - A standard Elasticsearch/OpenSearch `"type": "binary"` field stores doc
 	 values as `[VInt valueCount][VInt length][serialized bitmap]` (see
@@ -124,6 +168,9 @@ Confirming the doc-value layout
 	 either.
 
 Performance notes
+ - Prefer the native `roaring_bitmap` query over the script when the same
+	 reference bitmap is reused across searches: it is cacheable and can skip
+	 per-document doc-value decoding on a cache hit.
  - Put the script inside `bool.filter` (or `constant_score`) rather than a
 	 scoring `bool.should`, so the result can be cached and does not contribute
 	 to scores.
@@ -168,7 +215,7 @@ find /tmp/es-rb-plugin -type f -name "*.jar" -exec jar tf {} \; | grep RoaringBi
 Performance / benchmarking
  - Each module has a dependency-free benchmark that indexes a synthetic corpus
 	 and reports per-document latency/allocation for the supported operations,
-	 plus a decode-strategy micro-benchmark:
+	 plus a decode-strategy micro-benchmark and a native-query cache comparison:
 
 ```fish
 ./gradlew :es:benchmark
@@ -180,7 +227,7 @@ Performance / benchmarking
 
 Run with Docker Compose
  - The repository includes a `docker/es.dockerfile` for Elasticsearch and a `docker/os.dockerfile` for Opensearch and a `docker-compose.yml`.
- 	The Dockerfile installs the generated plugin zips into an Elasticsearch 9.5.7 image and Opensearch 3.10.1 image respectively.
+	The Dockerfile installs the generated plugin zips into an Elasticsearch 9.5.7 image and Opensearch 3.10.1 image respectively.
 
 Simplest (rebuild and run):
 
@@ -191,8 +238,8 @@ Simplest (rebuild and run):
 
 Notes
  - The Dockerfile expects `es/build/distributions/es-rb-plugin.zip` to exist
- 	when the image builds. If you prefer not to rebuild the image on every
- 	change, we can switch to installing the plugin at container runtime from a
+	when the image builds. If you prefer not to rebuild the image on every
+	change, we can switch to installing the plugin at container runtime from a
 	 mounted volume instead.
 
 Building RoaringBitmaps for use as `terms`
@@ -213,11 +260,11 @@ System.out.println(b64);
 
 Development tips
  - Source is placed in `es/src/main/java/...`. If you rename packages, ensure
- 	the `plugin-descriptor.properties` `classname` entry is updated to match
+	the `plugin-descriptor.properties` `classname` entry is updated to match
 	 the new FQN and that the `distZip` includes the jar containing the class.
  - The root Gradle task `dockerComposeUp` depends on `:es:distZip` so it will
- 	build the plugin before running Docker Compose; if packaging is incorrect
- 	you'll need to rebuild the plugin zip and inspect it manually.
+	build the plugin before running Docker Compose; if packaging is incorrect
+	you'll need to rebuild the plugin zip and inspect it manually.
 
 Acknowledgements
  - This project was inspired by and builds on ideas from `fastfilter-elasticsearch-plugin` by Luís Sena.
